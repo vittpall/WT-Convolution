@@ -16,3 +16,7 @@ held_jobs/
 *.OU
 *.ER
 QCHT/channel_cache/
+.venv/
+.ipynb_checkpoints/
+.env
+qiskit-ibm.json
