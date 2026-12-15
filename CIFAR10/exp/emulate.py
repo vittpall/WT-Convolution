@@ -32,6 +32,11 @@ p.add_argument('--seeds', nargs='+', type=int, default=[42, 123, 777, 1234, 9999
 p.add_argument('--shots', nargs='+', type=float, default=[1e4, 1e5, 1e6, 1e7, 1e8, math.inf])
 p.add_argument('--e1', type=float, default=2.5e-4, help='1-qubit gate error')
 p.add_argument('--e2', type=float, default=3e-3, help='CX error')
+p.add_argument('--noise', nargs='+', default=['shots', 'gates'], choices=['shots', 'gates'])
+p.add_argument('--sp-noise', action='store_true', help='also apply gate noise of the amplitude-encoding (state-prep) circuit')
+p.add_argument('--offset', choices=['uniform', 'subband'], default='uniform',
+               help='subband: per-subband offset max ||x on supp(j)|| (Haar forward transforms only)')
+p.add_argument('--tag', default='')
 p.add_argument('--n-test', type=int, default=10000)
 p.add_argument('--out', default=os.path.join(HERE, 'results', 'emulation.json'))
 args = p.parse_args()
@@ -56,6 +61,21 @@ def circuit_counts(kind, mh, mw):
         ops = t.count_ops()
         _counts[key] = (sum(v for k, v in ops.items() if k != 'cx'), ops.get('cx', 0))
     return _counts[key]
+
+
+_sp = {}
+
+
+def sp_counts(q):
+    """Transpiled (n1q, nCX) of StatePreparation of a generic real 2^q vector."""
+    if q not in _sp:
+        from qiskit import QuantumCircuit, transpile
+        from qiskit.circuit.library import StatePreparation
+        v = np.random.default_rng(0).random(2 ** q); v /= np.linalg.norm(v)
+        qc = QuantumCircuit(q); qc.append(StatePreparation(v), range(q))
+        ops = transpile(qc, basis_gates=['cx', 'rz', 'sx', 'x'], optimization_level=3, seed_transpiler=0).count_ops()
+        _sp[q] = (sum(v for k, v in ops.items() if k != 'cx'), ops.get('cx', 0))
+    return _sp[q]
 
 
 # ---------------- measurement emulation ----------------
@@ -97,7 +117,7 @@ def gather_index(bh, lh, bw, lw, b_h, b_w):
     return torch.tensor(idx.reshape(Kh * Kw, b_h * b_w), device=dev)
 
 
-def qmeasure(z, idx, lam, Tp):
+def qmeasure(z, idx, lam, Tp, lam_sp=0.0, sub=None):
     """z: exact orthonormal-transform output (B,C,H,W). idx: (K, Nb) block gather index.
     Tp: exact noisy channel in output space (Nb,Nb,Nb) or None (=> global depolarizing model)."""
     if math.isinf(Q.shots) and not Q.noisy:
@@ -106,7 +126,14 @@ def qmeasure(z, idx, lam, Tp):
     K, Nb = idx.shape
     flat = z.reshape(B * C, H * W).double()
     y = flat[:, idx]                                  # (BC, K, Nb)
-    c = y.norm(dim=-1, keepdim=True)                  # W^T 1 offset  =>  all amplitudes >= 0
+    if sub is None:
+        c = y.norm(dim=-1, keepdim=True)              # W^T 1 offset  =>  all amplitudes >= 0
+    else:                                             # per-subband offset: v_j = max_{i in subband(j)} ||x on supp(i)||
+        U, Smask, g, G = sub
+        x = y @ U                                     # block input in canonical order (y = x U^T)
+        vs = ((x * x) @ Smask.T).clamp_min(0).sqrt()  # ||x on supp(j)|| >= |y_j|
+        gi = g.expand_as(vs)
+        c = torch.zeros(*vs.shape[:-1], G, dtype=vs.dtype, device=vs.device).scatter_reduce(-1, gi, vs, 'amax').gather(-1, gi)
     yp = y + c
     norm2 = (yp * yp).sum(-1, keepdim=True).clamp_min(1e-300)
     u = yp / norm2.sqrt()
@@ -120,12 +147,16 @@ def qmeasure(z, idx, lam, Tp):
         pr = (1 - lam) * u * u + lam / Nb
     else:
         pr = u * u
+    lam_tot = lam
+    if Q.noisy and lam_sp > 0:                        # depolarizing on the prepared state commutes with the unitary
+        pr = (1 - lam_sp) * pr + lam_sp / Nb
+        lam_tot = 1 - (1 - lam) * (1 - lam_sp)
     if not math.isinf(Q.shots):
         Sb = max(1, int(round(Q.shots / K)))
         cnt = torch.binomial(torch.full(pr.shape, float(Sb), device=pr.device), pr.float().clamp(0, 1), generator=Q.gen)
         pr = cnt.double() / Sb
     if Q.noisy:                                       # standard global-depolarizing mitigation
-        pr = ((pr - lam / Nb) / (1 - lam)).clamp_min(0)
+        pr = ((pr - lam_tot / Nb) / (1 - lam_tot)).clamp_min(0)
     out = flat.clone()
     out[:, idx] = pr.sqrt() * norm2.sqrt() - c
     return out.reshape(B, C, H, W).float()
@@ -138,10 +169,10 @@ def emulated_forward(self, x):
         f0 = torch.nn.functional.pad(x, (0, self.wp - w, 0, self.hp - h))
     st = self._q
     X = st['Qfh'] @ f0 @ st['Qfw'].T
-    X = qmeasure(X, st['idx_f'], st['lam_f'], st['T_f']) * st['sf']
+    X = qmeasure(X, st['idx_f'], st['lam_f'], st['T_f'], st['lam_sp'], st.get('sub_f')) * st['sf']
     Y = sum(self.ST[i](self.conv[i](X * self.v[i])) for i in range(self.pods))
     y = st['Qgh'] @ Y @ st['Qgw'].T                 # inverse matrix G = sg * orthonormal Qg
-    y = qmeasure(y, st['idx_g'], st['lam_g'], st['T_g']) * st['sg']
+    y = qmeasure(y, st['idx_g'], st['lam_g'], st['T_g'], st['lam_sp']) * st['sg']
     y = y[..., :h, :w]
     return y + x if self.residual else y
 
@@ -169,6 +200,20 @@ def prepare(model, cfg_name):
         st['sf'], st['sg'] = st['sfh'] * st['sfw'], st['sgh'] * st['sgw']
         bh, bw = st['bh'], st['bw']; mh, mw = int(math.log2(bh)), int(math.log2(bw))
         n1, ncx = circuit_counts(tk, mh, mw)
+        s1, scx = sp_counts(mh + mw) if args.sp_noise else (0, 0)
+        st['lam_sp'] = 1 - (1 - args.e1) ** s1 * (1 - args.e2) ** scx
+        if args.offset == 'subband' and kind == 'haar':
+            if bh >= mod.hp:                           # global: canonical order = rows of F
+                A, B = st['Qfh'].cpu().numpy(), st['Qfw'].cpu().numpy()
+            else:
+                A, B = Lyr.haar_matrix(bh), Lyr.haar_matrix(bw)
+            U = np.kron(A, B)
+            sa, sb = (np.abs(A) > 1e-9).sum(1), (np.abs(B) > 1e-9).sum(1)
+            keys = {}
+            g = np.array([keys.setdefault((a, b2), len(keys)) for a in sa for b2 in sb])
+            st['sub_f'] = (torch.tensor(U, dtype=torch.float64, device=dev),
+                           torch.tensor((np.abs(U) > 1e-9).astype(float), dtype=torch.float64, device=dev),
+                           torch.tensor(g, device=dev), len(keys))
         for d, inv in (('f', False), ('g', True)):
             st['idx_' + d] = gather_index(*maps[d + 'h'], *maps[d + 'w'], bh, bw)
             st['lam_' + d] = 1 - (1 - args.e1) ** n1 * (1 - args.e2) ** ncx
@@ -182,7 +227,7 @@ def prepare(model, cfg_name):
             else:
                 st['T_' + d] = None
         info.append(dict(map=mod.hp, block=bh, qubits=mh + mw, blocks=(mod.hp // bh) * (mod.wp // bw), n1q=n1,
-                         ncx=ncx, lam=st['lam_f'], channel='aer-exact' if mh + mw <= 6 else 'global-depol (optimistic)'))
+                         ncx=ncx, lam=st['lam_f'], sp_cx=scx, lam_sp=st['lam_sp'], offset=args.offset, channel='aer-exact' if mh + mw <= 6 else 'global-depol (optimistic)'))
         mod._q = st
         mod.forward = emulated_forward.__get__(mod)
     return info
@@ -209,9 +254,9 @@ for cfg in args.configs:
         model.load_state_dict(torch.load(os.path.join(HERE, 'results', f'{cfg}_s{seed}.pth'), map_location=dev))
         clean = acc(model)
         circ = prepare(model, cfg)
-        for noisy in (False, True):
+        for noisy in [m == 'gates' for m in args.noise]:
             for S in args.shots:
-                key = f'{cfg}|{seed}|{"gates" if noisy else "shots"}|{S:g}'
+                key = f'{cfg}|{seed}|{"gates" if noisy else "shots"}|{S:g}{args.tag}'
                 if key in results:
                     continue
                 Q.shots, Q.noisy = S, noisy
@@ -221,6 +266,6 @@ for cfg in args.configs:
                                     acc=a, clean=clean)
                 print(f'{key:40s} acc {a:6.2f}  (clean {clean:.2f})', flush=True)
                 json.dump(results, open(args.out, 'w'))
-        results[f'{cfg}|circuits'] = circ
+        results[f'{cfg}|circuits{args.tag}'] = circ
         json.dump(results, open(args.out, 'w'))
 print('saved', args.out)
