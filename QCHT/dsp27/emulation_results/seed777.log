@@ -1,0 +1,7 @@
+haar_p3_L2|777|gates|100000_paper        acc  90.58  (clean 91.16)
+haar_p3_L2|777|gates|1e+06_paper         acc  91.16  (clean 91.16)
+saved emulation_results/seed777.json
+haar_p3_L2|777|gates|100000_matched      acc  73.16  (clean 91.16)
+haar_p3_L2|777|gates|1e+06_matched       acc  74.63  (clean 91.16)
+haar_p3_L2|777|gates|inf_matched         acc  74.76  (clean 91.16)
+saved emulation_results/seed777.json

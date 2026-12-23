@@ -1,0 +1,7 @@
+haar_p3_L2|1234|gates|100000_paper       acc  90.28  (clean 90.95)
+haar_p3_L2|1234|gates|1e+06_paper        acc  90.92  (clean 90.95)
+saved emulation_results/seed1234.json
+haar_p3_L2|1234|gates|100000_matched     acc  77.08  (clean 90.95)
+haar_p3_L2|1234|gates|1e+06_matched      acc  78.34  (clean 90.95)
+haar_p3_L2|1234|gates|inf_matched        acc  78.35  (clean 90.95)
+saved emulation_results/seed1234.json
