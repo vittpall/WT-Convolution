@@ -20,3 +20,6 @@ QCHT/channel_cache/
 .ipynb_checkpoints/
 .env
 qiskit-ibm.json
+
+# internal planning notes (not part of the code release)
+RESUBMISSION_PLAN.md
