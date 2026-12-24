@@ -42,6 +42,8 @@ p.add_argument('--tag', default='')
 p.add_argument('--readout', nargs=2, type=float, default=None, metavar=('P10', 'P01'),
                help='readout error per qubit (read 1 when 0, read 0 when 1), not mitigated')
 p.add_argument('--extra-depol', type=float, default=0.0, help='extra depolarizing per circuit, not mitigated')
+p.add_argument('--mitigate-matched', action='store_true',
+               help='also mitigate readout (inverse confusion matrix) and the extra depolarizing term (assumed calibrated)')
 p.add_argument('--threads', type=int, default=1)
 p.add_argument('--n-test', type=int, default=10000)
 p.add_argument('--out', default=os.path.join(HERE, 'results', 'emulation.json'))
@@ -137,6 +139,15 @@ def readout_matrix(n):
     return _R[n]
 
 
+_Ri = {}
+
+
+def readout_inverse(n):
+    if n not in _Ri:
+        _Ri[n] = torch.linalg.inv(readout_matrix(n))
+    return _Ri[n]
+
+
 def qmeasure(z, idx, lam, Tp, lam_sp=0.0, sub=None):
     """z: exact orthonormal-transform output (B,C,H,W). idx: (K, Nb) block gather index.
     Tp: exact noisy channel in output space (Nb,Nb,Nb) or None (=> global depolarizing model)."""
@@ -173,6 +184,8 @@ def qmeasure(z, idx, lam, Tp, lam_sp=0.0, sub=None):
         lam_tot = 1 - (1 - lam) * (1 - lam_sp)
     if Q.noisy and args.extra_depol > 0:            # unmodelled hardware error, fitted to ibm_kingston
         pr = (1 - args.extra_depol) * pr + args.extra_depol / Nb
+        if args.mitigate_matched:
+            lam_tot = 1 - (1 - lam_tot) * (1 - args.extra_depol)
     if Q.noisy and args.readout:                      # same readout error on every qubit
         R = readout_matrix(int(round(math.log2(Nb)))).to(pr.device)
         pr = pr @ R.T
@@ -180,6 +193,8 @@ def qmeasure(z, idx, lam, Tp, lam_sp=0.0, sub=None):
         Sb = max(1, int(round(Q.shots / K)))
         cnt = torch.binomial(torch.full(pr.shape, float(Sb), device=pr.device), pr.float().clamp(0, 1), generator=Q.gen)
         pr = cnt.double() / Sb
+    if Q.noisy and args.readout and args.mitigate_matched:   # readout mitigation: p = R^-1 p_measured
+        pr = pr @ readout_inverse(int(round(math.log2(Nb)))).to(pr.device).T
     if Q.noisy:                                       # standard global-depolarizing mitigation
         pr = ((pr - lam_tot / Nb) / (1 - lam_tot)).clamp_min(0)
     out = flat.clone()
